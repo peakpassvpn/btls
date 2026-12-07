@@ -79,7 +79,6 @@ jobs:
           submodules: true
 
       - name: validate sail_ref
-        id: sail-ref
         env:
           SAIL_REF: ${{ inputs.sail_ref }}
         run: |
@@ -99,39 +98,41 @@ jobs:
             echo "::error::sail_ref failed git check-ref-format"
             exit 1
           fi
-          printf 'ref=%s\n' "$ref" >>"$GITHUB_OUTPUT"
 
       - name: checkout sail
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: peakpassvpn/sail
-          ref: ${{ steps.sail-ref.outputs.ref }}
+          ref: master
           path: sail
 
-      - name: verify sail commit
+      - name: select and verify sail commit
         env:
-          SAIL_REF: ${{ steps.sail-ref.outputs.ref }}
+          SAIL_REF: ${{ inputs.sail_ref }}
         run: |
           set -euo pipefail
-          head_sha=$(git -C sail rev-parse --verify "HEAD^{commit}" | tr -d '\r')
-          if [[ "$SAIL_REF" == "master" ]]; then
+          ref="${SAIL_REF:-master}"
+          if [[ "$ref" == "master" ]]; then
+            head_sha=$(git -C sail rev-parse --verify "HEAD^{commit}" | tr -d '\r')
             git -C sail show-ref --verify --quiet refs/remotes/origin/master
             git -C sail merge-base --is-ancestor "$head_sha" refs/remotes/origin/master
-          elif [[ "$SAIL_REF" == ci/* ]]; then
-            git -C sail show-ref --verify --quiet "refs/remotes/origin/$SAIL_REF"
-            git -C sail merge-base --is-ancestor "$head_sha" "refs/remotes/origin/$SAIL_REF"
-          elif [[ "$SAIL_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
-            tag_sha=$(git -C sail rev-parse --verify "refs/tags/$SAIL_REF^{commit}" | tr -d '\r')
+          elif [[ "$ref" == ci/* ]]; then
+            git -C sail fetch --depth=1 --no-tags origin '+refs/heads/ci/*:refs/remotes/origin/ci/*'
+            git -C sail show-ref --verify --quiet "refs/remotes/origin/$ref"
+            git -C sail checkout --detach "refs/remotes/origin/$ref"
+            head_sha=$(git -C sail rev-parse --verify "HEAD^{commit}" | tr -d '\r')
+            git -C sail merge-base --is-ancestor "$head_sha" "refs/remotes/origin/$ref"
+          elif [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            git -C sail fetch --depth=1 --no-tags origin '+refs/tags/v*:refs/tags/v*'
+            tag_sha=$(git -C sail rev-parse --verify "refs/tags/$ref^{commit}" | tr -d '\r')
+            git -C sail checkout --detach "$tag_sha"
+            head_sha=$(git -C sail rev-parse --verify "HEAD^{commit}" | tr -d '\r')
             if [[ "$head_sha" != "$tag_sha" ]]; then
-              echo "::error::checked-out commit $head_sha does not match tag $SAIL_REF ($tag_sha)"
+              echo "::error::checked-out commit $head_sha does not match tag $ref ($tag_sha)"
               exit 1
             fi
           else
-            if [[ "$head_sha" != "$SAIL_REF" ]]; then
-              echo "::error::checked-out commit $head_sha does not match requested SHA $SAIL_REF"
-              exit 1
-            fi
-            fetch_args=(--filter=blob:none --no-tags)
+            fetch_args=(--no-tags)
             if [[ "$(git -C sail rev-parse --is-shallow-repository | tr -d '\r')" == "true" ]]; then
               fetch_args+=(--unshallow)
             fi
@@ -139,15 +140,25 @@ jobs:
               '+refs/heads/master:refs/remotes/origin/master' \
               '+refs/heads/ci/*:refs/remotes/origin/ci/*' \
               '+refs/tags/v*:refs/tags/v*'
+            if ! git -C sail cat-file -e "$ref^{commit}" 2>/dev/null; then
+              echo "::error::commit $ref does not exist on official branches or release tags"
+              exit 1
+            fi
             ancestor=false
             for allowed_ref in $(git -C sail for-each-ref --format='%(refname)' refs/remotes/origin/master 'refs/remotes/origin/ci/*' 'refs/tags/v*' | tr -d '\r'); do
-              if git -C sail merge-base --is-ancestor "$head_sha" "$allowed_ref"; then
+              if git -C sail merge-base --is-ancestor "$ref" "$allowed_ref"; then
                 ancestor=true
                 break
               fi
             done
             if [[ "$ancestor" != true ]]; then
-              echo "::error::commit $head_sha is not reachable from origin/master, origin/ci/*, or tags v*"
+              echo "::error::commit $ref is not reachable from origin/master, origin/ci/*, or tags v*"
+              exit 1
+            fi
+            git -C sail checkout --detach "$ref"
+            head_sha=$(git -C sail rev-parse --verify "HEAD^{commit}" | tr -d '\r')
+            if [[ "$head_sha" != "$ref" ]]; then
+              echo "::error::checked-out commit $head_sha does not match requested SHA $ref"
               exit 1
             fi
           fi
