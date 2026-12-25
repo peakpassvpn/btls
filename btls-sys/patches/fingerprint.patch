@@ -1,8 +1,8 @@
 diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
-index d54a874..0b804ba 100644
+index b073b80..7ecab9e 100644
 --- a/include/openssl/ssl.h
 +++ b/include/openssl/ssl.h
-@@ -2971,6 +2971,18 @@ typedef int (*SSL_client_hello_finalize_cb_func)(
+@@ -3188,6 +3188,18 @@ typedef int (*SSL_client_hello_finalize_cb_func)(
      const uint8_t client_random[32], const uint8_t x25519_private_key[32],
      uint8_t out_session_id[32]);
  
@@ -22,43 +22,37 @@ index d54a874..0b804ba 100644
  // handshake fails unless the ClientHello carries a 32-byte session ID (TLS 1.3
  // compatibility mode) and an X25519 or X25519MLKEM768 key share. It does not
 diff --git a/ssl/encrypted_client_hello.cc b/ssl/encrypted_client_hello.cc
-index 46ba196..c936cc4 100644
+index 31f4941..65ca258 100644
 --- a/ssl/encrypted_client_hello.cc
 +++ b/ssl/encrypted_client_hello.cc
-@@ -741,6 +741,17 @@ static bool setup_ech_grease(SSL_HANDSHAKE *hs) {
-                               : EVP_has_aes_hardware();
-   const EVP_HPKE_AEAD *aead =
-       has_aes_hw ? EVP_hpke_aes_128_gcm() : EVP_hpke_chacha20_poly1305();
-+  switch (hs->config->ech_grease_aead_id) {
-+    case EVP_HPKE_AES_128_GCM:
-+      aead = EVP_hpke_aes_128_gcm();
-+      break;
-+    case EVP_HPKE_AES_256_GCM:
-+      aead = EVP_hpke_aes_256_gcm();
-+      break;
-+    case EVP_HPKE_CHACHA20_POLY1305:
-+      aead = EVP_hpke_chacha20_poly1305();
-+      break;
-+  }
-   static_assert(ssl_grease_ech_config_id < sizeof(hs->grease_seed),
-                 "hs->grease_seed is too small");
-   uint8_t config_id = hs->grease_seed[ssl_grease_ech_config_id];
-@@ -765,7 +776,9 @@ static bool setup_ech_grease(SSL_HANDSHAKE *hs) {
-   // estimate maximum_name_length to be between 32 and 100 bytes. Then round up
-   // to a multiple of 32, to match RFC 9849, section 6.1.3.
-   const size_t payload_len =
--      32 * random_size(128 / 32, 224 / 32) + aead_overhead(aead);
-+      hs->config->ech_grease_payload_len != 0
-+          ? hs->config->ech_grease_payload_len
-+          : 32 * random_size(128 / 32, 224 / 32) + aead_overhead(aead);
+@@ -806,7 +806,21 @@ static bool setup_ech_grease(SSL_HANDSHAKE *hs,
+       return false;
+     }
+   } else {
+-    payload_len = 32 * random_size(128 / 32, 224 / 32) + aead_overhead(aead);
++    switch (hs->config->ech_grease_aead_id) {
++      case EVP_HPKE_AES_128_GCM:
++        aead = EVP_hpke_aes_128_gcm();
++        break;
++      case EVP_HPKE_AES_256_GCM:
++        aead = EVP_hpke_aes_256_gcm();
++        break;
++      case EVP_HPKE_CHACHA20_POLY1305:
++        aead = EVP_hpke_chacha20_poly1305();
++        break;
++    }
++    payload_len = hs->config->ech_grease_payload_len != 0
++                      ? hs->config->ech_grease_payload_len
++                      : 32 * random_size(128 / 32, 224 / 32) +
++                            aead_overhead(aead);
+   }
    bssl::ScopedCBB cbb;
    CBB enc_cbb, payload_cbb;
-   uint8_t *payload;
 diff --git a/ssl/internal.h b/ssl/internal.h
-index c39beab..cea2c96 100644
+index 582d3d4..657b764 100644
 --- a/ssl/internal.h
 +++ b/ssl/internal.h
-@@ -3427,6 +3427,10 @@ struct SSL_CONFIG {
+@@ -3607,6 +3607,10 @@ struct SSL_CONFIG {
  
    // Client-only: see |SSL_set_client_hello_finalize_cb|.
    SSL_client_hello_finalize_cb_func client_hello_finalize_cb = nullptr;
@@ -70,10 +64,10 @@ index c39beab..cea2c96 100644
    // PSK-based key exchanges.
    UniquePtr<char> psk_identity_hint;
 diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
-index b7c9eed..80a64fd 100644
+index 9075a10..bf5e9e1 100644
 --- a/ssl/ssl_lib.cc
 +++ b/ssl/ssl_lib.cc
-@@ -2327,6 +2327,22 @@ void SSL_set_custom_verify(
+@@ -2444,6 +2444,22 @@ void SSL_set_custom_verify(
    ssl_impl->config->custom_verify_callback = callback;
  }
  

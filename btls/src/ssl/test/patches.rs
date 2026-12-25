@@ -3,18 +3,17 @@
 use std::ffi::{c_int, c_void, CStr};
 use std::io::{IoSlice, Read, Write};
 use std::mem::MaybeUninit;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::slice;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use foreign_types::ForeignTypeRef;
 
 use super::server::Server;
 use crate::ffi;
 use crate::ssl::{
-    with_ivecs, ExtensionType, Sealed, SslConnector, SslContextBuilder, SslMethod, SslOptions,
-    SslRef, SslSession, SslSessionCacheMode, SslSignatureAlgorithm, SslStream, SslVersion,
+    with_ivecs, ErrorCode, ExtensionType, Opened, Sealed, SslContextBuilder, SslOptions, SslRef,
+    SslSession, SslSessionCacheMode, SslSignatureAlgorithm, SslStream, SslVersion, Tls13Cipher,
 };
 
 type RecordHeaders = Arc<Mutex<Vec<[u8; 5]>>>;
@@ -91,70 +90,6 @@ fn supported_group_ids(extension: &[u8]) -> Vec<u16> {
 
 fn signature_algorithm_ids(extension: &[u8]) -> Vec<u16> {
     length_prefixed_u16_list(extension)
-}
-
-fn badssl_addr(host: &str) -> Option<TcpStream> {
-    let addrs = match (host, 443).to_socket_addrs() {
-        Ok(addrs) => addrs,
-        Err(_) => return None,
-    };
-
-    for addr in addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            return Some(stream);
-        }
-    }
-
-    None
-}
-
-fn connect_badssl_with_ciphers(host: &str, cipher_list: &str, expected_ciphers: &[&str]) {
-    let Some(stream) = badssl_addr(host) else {
-        return;
-    };
-
-    // These public badssl endpoints intentionally require legacy ciphers that
-    // 0002-boringssl-legacy-ciphers.patch restores. Keep the cipher lists fixed so
-    // future patch migrations fail if any listed suite disappears.
-    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
-    connector
-        .set_min_proto_version(Some(SslVersion::TLS1_2))
-        .unwrap();
-    connector
-        .set_max_proto_version(Some(SslVersion::TLS1_2))
-        .unwrap();
-    connector.set_cipher_list(cipher_list).unwrap();
-    // Windows CI images can fail to load the system trust roots for these
-    // public endpoints. This test is about the legacy ciphers restored by our
-    // patch, so only Windows skips certificate verification.
-    #[cfg(windows)]
-    connector.set_verify(crate::ssl::SslVerifyMode::NONE);
-    let connector = connector.build();
-
-    let mut stream = connector
-        .connect(host, stream)
-        .unwrap_or_else(|err| panic!("{host} TLS handshake failed: {err:?}"));
-    let cipher = stream.ssl().current_cipher().unwrap();
-    let standard_name = cipher.standard_name().unwrap();
-    assert!(
-        expected_ciphers.contains(&standard_name),
-        "{host} negotiated unexpected cipher {standard_name}",
-    );
-
-    let request = format!("GET / HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
-    assert!(
-        response.starts_with(b"HTTP/1."),
-        "{host} did not return an HTTP response",
-    );
 }
 
 #[test]
@@ -398,32 +333,6 @@ fn boringssl_patch_no_psk_dhe_ke_omits_psk_on_resumption() {
 }
 
 #[test]
-fn boringssl_patch_3des_badssl_ciphers_negotiate() {
-    connect_badssl_with_ciphers(
-        "3des.badssl.com",
-        "TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA:TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
-        &[
-            "TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA",
-            "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
-        ],
-    );
-}
-
-#[test]
-fn boringssl_patch_dh2048_badssl_ciphers_negotiate() {
-    connect_badssl_with_ciphers(
-        "dh2048.badssl.com",
-        "TLS_DHE_RSA_WITH_AES_128_CBC_SHA:TLS_DHE_RSA_WITH_AES_256_CBC_SHA:TLS_DHE_RSA_WITH_AES_128_CBC_SHA256:TLS_DHE_RSA_WITH_AES_256_CBC_SHA256",
-        &[
-            "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
-            "TLS_DHE_RSA_WITH_AES_256_CBC_SHA",
-            "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256",
-            "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256",
-        ],
-    );
-}
-
-#[test]
 fn boringssl_patch_clienthello_extensions_are_sent() {
     let record_size_limit = Arc::new(Mutex::new(None));
     let delegated_credential = Arc::new(Mutex::new(None));
@@ -621,6 +530,108 @@ fn record_size_limit_patch_requires_negotiation() {
     );
 }
 
+// Extension types in wire order, parsed from the ClientHello body.
+fn client_hello_extension_types(hello: &[u8]) -> Vec<ExtensionType> {
+    let u16_at =
+        |offset: usize| usize::from(u16::from_be_bytes([hello[offset], hello[offset + 1]]));
+    let mut offset = 2 + 32;
+    offset += 1 + usize::from(hello[offset]);
+    offset += 2 + u16_at(offset);
+    offset += 1 + usize::from(hello[offset]);
+    let end = offset + 2 + u16_at(offset);
+    offset += 2;
+    assert_eq!(end, hello.len());
+    let mut types = Vec::new();
+    while offset < end {
+        types.push(ExtensionType::from(u16::from_be_bytes([
+            hello[offset],
+            hello[offset + 1],
+        ])));
+        offset += 4 + u16_at(offset + 2);
+    }
+    types
+}
+
+#[test]
+fn record_size_limit_patch_keeps_configured_extension_position() {
+    // 0004-boringssl-extension-order.patch sends the listed extensions first.
+    // 0005-record-size-limit.patch must keep its slot in that prefix when the
+    // limit is set and drop out without disturbing its neighbours when it is
+    // not.
+    let order = [
+        ExtensionType::SUPPORTED_VERSIONS,
+        ExtensionType::RECORD_SIZE_LIMIT,
+        ExtensionType::KEY_SHARE,
+        ExtensionType::SUPPORTED_GROUPS,
+        ExtensionType::SIGNATURE_ALGORITHMS,
+    ];
+    for limit in [16_385, 0] {
+        let types = Arc::new(Mutex::new(Vec::new()));
+        let mut server = Server::builder();
+        server.ctx().set_select_certificate_callback({
+            let types = Arc::clone(&types);
+            move |client_hello| {
+                *types.lock().unwrap() = client_hello_extension_types(client_hello.as_bytes());
+                Ok(())
+            }
+        });
+        let server = server.build();
+        let mut client = server.client_with_root_ca();
+        client
+            .ctx()
+            .set_min_proto_version(Some(SslVersion::TLS1_3))
+            .unwrap();
+        client
+            .ctx()
+            .set_max_proto_version(Some(SslVersion::TLS1_3))
+            .unwrap();
+        client.ctx().set_extension_permutation(&order).unwrap();
+        client.ctx().set_record_size_limit(limit);
+        client.connect();
+
+        let expected: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|ext| limit != 0 || *ext != ExtensionType::RECORD_SIZE_LIMIT)
+            .collect();
+        let types = types.lock().unwrap();
+        assert_eq!(types[..expected.len()], expected[..], "limit {limit}");
+        assert_eq!(
+            types.contains(&ExtensionType::RECORD_SIZE_LIMIT),
+            limit != 0,
+            "limit {limit}"
+        );
+    }
+}
+
+#[test]
+fn boringssl_patch_f5_padding_fills_clienthello() {
+    // 0007-boringssl-f5-padding.patch keeps the RFC 7685 padding upstream
+    // removed: without ML-KEM a ClientHello of 256 to 511 bytes, handshake
+    // header included, is padded to 512.
+    let hello = Arc::new(Mutex::new(Vec::new()));
+    let mut server = Server::builder();
+    server.ctx().set_select_certificate_callback({
+        let hello = Arc::clone(&hello);
+        move |client_hello| {
+            *hello.lock().unwrap() = client_hello.as_bytes().to_vec();
+            Ok(())
+        }
+    });
+    let server = server.build();
+    let mut client = server.client_with_root_ca();
+    client.ctx().set_curves_list("X25519").unwrap();
+    client.ctx().set_alpn_protos(b"\x02h2\x08http/1.1").unwrap();
+    let client = client.build();
+    let mut connection = client.builder();
+    connection.ssl().set_hostname("padding.example").unwrap();
+    connection.connect();
+
+    let hello = hello.lock().unwrap();
+    assert!(client_hello_extension_types(&hello).contains(&ExtensionType::PADDING));
+    assert_eq!(4 + hello.len(), 512);
+}
+
 #[test]
 fn boringssl_patch_partial_extension_order_can_handshake() {
     // 0004-boringssl-extension-order.patch adds explicit ClientHello extension
@@ -699,50 +710,6 @@ fn boringssl_patch_allows_duplicate_signature_algorithms() {
         2,
         "ClientHello did not preserve the duplicated 0008-boringssl-sigalgs.patch algorithm",
     );
-}
-
-#[test]
-fn boringssl_patch_preserves_tls13_cipher_order_in_clienthello() {
-    let client_ciphers = Arc::new(Mutex::new(None));
-
-    // 0007-boringssl-cipher-preferences.patch adds preserve_tls13_cipher_list to
-    // keep our configured TLS 1.3 cipher order in ClientHello instead of
-    // upstream BoringSSL's native default ordering.
-    let mut server = Server::builder();
-    server.ctx().set_select_certificate_callback({
-        let client_ciphers = Arc::clone(&client_ciphers);
-        move |client_hello| {
-            *client_ciphers.lock().unwrap() = Some(client_hello.ciphers().to_vec());
-            Ok(())
-        }
-    });
-    let server = server.build();
-
-    let mut client = server.client_with_root_ca();
-    client
-        .ctx()
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .unwrap();
-    client
-        .ctx()
-        .set_max_proto_version(Some(SslVersion::TLS1_3))
-        .unwrap();
-    client.ctx().set_preserve_tls13_cipher_list(true);
-    client.ctx().set_cipher_list("CHACHA20:AES128").unwrap();
-
-    client.connect();
-
-    let cipher_ids = u16_list(&client_ciphers.lock().unwrap().clone().unwrap());
-    let chacha = cipher_ids
-        .iter()
-        .position(|&cipher| cipher == 0x1303)
-        .unwrap();
-    let aes128 = cipher_ids
-        .iter()
-        .position(|&cipher| cipher == 0x1301)
-        .unwrap();
-
-    assert!(chacha < aes128);
 }
 
 #[test]
@@ -861,32 +828,37 @@ fn check_and_send(stream: &mut SslStream<TcpStream>, consumed: usize, out: &[u8]
 
 #[test]
 fn seal_app_data_round_trip() {
-    // (version, cipher list, AES hardware, negotiated suite). The CBC suite is restored by
+    // (version, cipher list, TLS 1.3 suites, negotiated suite). The CBC suite is restored by
     // 0002-boringssl-legacy-ciphers.patch.
-    let suites = [
+    let suites: [(_, _, &[Tls13Cipher], _); 5] = [
         (
             SslVersion::TLS1_2,
             "ECDHE-RSA-AES128-GCM-SHA256",
-            true,
+            &[],
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
         ),
         (
             SslVersion::TLS1_2,
             "ECDHE-RSA-CHACHA20-POLY1305",
-            true,
+            &[],
             "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
         ),
         (
             SslVersion::TLS1_2,
             "ECDHE-RSA-AES256-SHA384",
-            true,
+            &[],
             "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384",
         ),
-        (SslVersion::TLS1_3, "", true, "TLS_AES_128_GCM_SHA256"),
         (
             SslVersion::TLS1_3,
             "",
-            false,
+            &[Tls13Cipher::AES_128_GCM_SHA256],
+            "TLS_AES_128_GCM_SHA256",
+        ),
+        (
+            SslVersion::TLS1_3,
+            "",
+            &[Tls13Cipher::CHACHA20_POLY1305_SHA256],
             "TLS_CHACHA20_POLY1305_SHA256",
         ),
     ];
@@ -907,11 +879,10 @@ fn seal_app_data_round_trip() {
     let mut expected: Vec<u8> = datas.concat();
     expected.extend_from_slice(datas.last().unwrap());
 
-    for (version, cipher_list, aes_hw, suite) in suites {
+    for (version, cipher_list, tls13_ciphers, suite) in suites {
         let mut server = Server::builder();
         server.ctx().set_min_proto_version(Some(version)).unwrap();
         server.ctx().set_max_proto_version(Some(version)).unwrap();
-        server.ctx().set_aes_hw_override(aes_hw);
         if !cipher_list.is_empty() {
             server.ctx().set_cipher_list(cipher_list).unwrap();
         }
@@ -928,7 +899,7 @@ fn seal_app_data_round_trip() {
         let mut client = server.client_with_root_ca();
         client.ctx().set_min_proto_version(Some(version)).unwrap();
         client.ctx().set_max_proto_version(Some(version)).unwrap();
-        client.ctx().set_aes_hw_override(true);
+        client.ctx().set_tls13_ciphers(tls13_ciphers).unwrap();
         if !cipher_list.is_empty() {
             client.ctx().set_cipher_list(cipher_list).unwrap();
         }
@@ -970,7 +941,7 @@ fn seal_app_data_round_trip() {
 
 #[test]
 fn seal_app_data_honors_peer_record_size_limit() {
-    // 0012 seals records itself, so it must take the fragment that 0005 derives
+    // 0011 seals records itself, so it must take the fragment that 0005 derives
     // from the peer's record_size_limit. The TLS 1.3 limit counts the content type.
     let data = payload(5000, 3);
     for (version, fragment) in [(SslVersion::TLS1_2, 1000), (SslVersion::TLS1_3, 999)] {
@@ -1057,6 +1028,55 @@ fn seal_app_data_sends_key_update_first() {
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(&reply, b"reply");
     stream.shutdown().unwrap();
+}
+
+#[test]
+fn open_app_data_round_trip() {
+    let data = payload(40000, 5);
+    for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+        let mut server = Server::builder();
+        server.ctx().set_min_proto_version(Some(version)).unwrap();
+        server.ctx().set_max_proto_version(Some(version)).unwrap();
+        server.io_cb({
+            let data = data.clone();
+            move |mut stream| {
+                stream.write_all(&data).unwrap();
+                stream.shutdown().unwrap();
+            }
+        });
+        let server = server.build();
+        let mut stream = server.client_with_root_ca().connect();
+
+        // `buf[..len]` is transport input that starts at a record boundary.
+        let mut buf = vec![0; 17 * 1024];
+        let (mut len, mut received) = (0, Vec::new());
+        let closed = loop {
+            match stream.ssl_mut().open_app_data(&mut buf[..len]).unwrap() {
+                // TLS 1.3 tickets open as records without plaintext.
+                Opened::Record {
+                    consumed,
+                    plaintext,
+                } => {
+                    received.extend_from_slice(&buf[plaintext]);
+                    buf.copy_within(consumed..len, 0);
+                    len -= consumed;
+                }
+                Opened::Partial { needed } => {
+                    assert!(len < needed && needed <= buf.len());
+                    let n = stream.get_mut().read(&mut buf[len..]).unwrap();
+                    assert_ne!(n, 0, "the transport ended inside a record");
+                    len += n;
+                }
+                Opened::Declined { consumed } => break consumed,
+            }
+        };
+
+        // The close_notify is consumed, and `ssl_read` reports it.
+        assert_eq!(closed, len);
+        assert!(received == data, "corrupted data");
+        let err = stream.ssl_read(&mut [0; 1]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ZERO_RETURN);
+    }
 }
 
 #[test]

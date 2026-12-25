@@ -8,27 +8,39 @@
 #include <pthread.h>
 #include <stdio.h>
 
+static int inject_failure;
 static unsigned setup_failures;
 
 #ifdef __APPLE__
 int pthread_setspecific(pthread_key_t key, const void *value) {
-#else
-int __wrap_pthread_setspecific(pthread_key_t key, const void *value) {
-#endif
   (void)key;
   (void)value;
   ++setup_failures;
   return EAGAIN;
 }
+#else
+int __real_pthread_setspecific(pthread_key_t key, const void *value);
+
+int __wrap_pthread_setspecific(pthread_key_t key, const void *value) {
+  if (!inject_failure) {
+    return __real_pthread_setspecific(key, value);
+  }
+  ++setup_failures;
+  return EAGAIN;
+}
+#endif
 
 int main(void) {
   unsigned char out[32];
+  inject_failure = 1;
   for (unsigned i = 0; i < 2; ++i) {
     if (RAND_bytes(out, sizeof(out)) != 1) {
+      inject_failure = 0;
       fputs("RAND_bytes failed instead of using its stack fallback\n", stderr);
       return 1;
     }
   }
+  inject_failure = 0;
   if (setup_failures < 2) {
     fputs("thread-local setup failure was not exercised\n", stderr);
     return 1;

@@ -15,12 +15,6 @@ below are not offered upstream.
   for. Without it, CMake targets the SDK's version, and linking for an
   older iOS warns on every object or fails (`___chkstk_darwin` below
   iOS 13).
-- **`SslRef::set_connect_state` / `set_accept_state`** (`btls`): a caller
-  that wraps an `Ssl` in `SslStream::new` and drives the handshake itself
-  could not pick the side without the FFI. sail drives its TCP handshakes
-  over memory buffers, but still calls `SSL_set_connect_state` /
-  `SSL_set_accept_state` through `btls-sys` itself, so nothing in sail
-  uses this patch today: it can be dropped, or sail can move to it.
 - **REALITY hooks** (`btls-sys`, `reality.patch` on BoringSSL):
   - `SSL_set_client_hello_finalize_cb` hands the encoded first ClientHello,
     the client random and the X25519 private key to a callback that
@@ -32,19 +26,6 @@ below are not offered upstream.
   payload length of the ECH GREASE extension, which BoringSSL picks by AES
   hardware and at random. Imitating Firefox needs ChaCha20-Poly1305 and a
   240-byte payload.
-
-## Safety backports
-
-- The BoringSSL RAND thread-local failure cleanup fix is applied to both
-  normal and FIPS source builds, from upstream btls commit
-  [`afe306ce`](https://github.com/0x676e67/btls/commit/afe306ce5759c7311fd78067d5ca273ed5ec064c).
-  The ASan CI job exercises the stack fallback when thread-local setup fails.
-- AES key schedules are fully initialized before Rust owns them, and HMAC
-  construction checks allocation and owns the context before fallible setup.
-  These targeted fixes come from upstream btls commit
-  [`ddf2c9ea`](https://github.com/0x676e67/btls/commit/ddf2c9ea12106be5b4f61cbbbc5d21898e992631),
-  without taking its unrelated API additions. They can be dropped when a
-  later upstream merge includes the equivalent changes.
 
 ## When it could go away
 

@@ -164,7 +164,7 @@ fn get_boringssl_source_path(config: &Config) -> &Path {
             println!("cargo:warning=fetching boringssl git submodule");
 
             run_command(
-                Command::new("git")
+                git_command()
                     .args(["submodule", "update", "--init", "--recursive"])
                     .arg(&submodule_path),
             )
@@ -277,6 +277,10 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
     }
 
     if config.host == config.target {
+        if config.target == "aarch64-pc-windows-msvc" {
+            // MSVC cannot assemble BoringSSL's Arm64 .S sources.
+            boringssl_cmake.define("OPENSSL_NO_ASM", "YES");
+        }
         return boringssl_cmake;
     }
 
@@ -530,13 +534,13 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
 
     // NOTE: init git in the copied files, so we can apply patches
     if !has_git {
-        run_command(Command::new("git").arg("init").current_dir(src_path))?;
+        run_command(git_command().arg("init").current_dir(src_path))?;
     }
 
     if config.features.allow_crl_extensions_bad_version {
         println!(
-            "cargo:warning=applying the patch for disabling cert version \
-            validation for extensions"
+            "cargo:warning=applying the patch for disabling certificate and \
+            CRL version validation for extensions"
         );
         apply_patch(config, "bad-cert-verification.patch")?;
     }
@@ -557,13 +561,16 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
             "0004-boringssl-extension-order.patch",
             "0005-record-size-limit.patch",
             "0006-delegated-credentials.patch",
-            "0007-boringssl-cipher-preferences.patch",
+            "0007-boringssl-f5-padding.patch",
             "0008-boringssl-sigalgs.patch",
             "0009-boringssl-zstd-cert-compression.patch",
             "0010-boringssl-build-compat.patch",
-            "0011-boringssl-prefix-struct-tags.patch",
-            "0012-boringssl-seal-app-data.patch",
-            "0013-boringssl-cheap-error-reset.patch",
+            "0011-boringssl-seal-app-data.patch",
+            "0012-boringssl-cheap-error-reset.patch",
+            "0013-ech-grease-payload-policy.patch",
+            "0014-boringssl-open-app-data.patch",
+            "reality.patch",
+            "fingerprint.patch",
         ] {
             println!("cargo:warning=applying {patch_name} to boringssl");
             apply_patch(config, patch_name)?;
@@ -582,12 +589,6 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
 
     println!("cargo:warning=applying loongarch patch to boringssl");
     apply_patch(config, "boringssl-loongarch.patch")?;
-
-    println!("cargo:warning=applying reality patch to boringssl");
-    apply_patch(config, "reality.patch")?;
-
-    println!("cargo:warning=applying fingerprint patch to boringssl");
-    apply_patch(config, "fingerprint.patch")?;
 
     if config.features.underscore_wildcards {
         println!("cargo:warning=applying underscore wildcards patch to boringssl");
@@ -622,13 +623,43 @@ fn apply_patch(config: &Config, patch_name: &str) -> io::Result<()> {
     }
 
     run_command(
-        Command::new("git")
+        git_command()
             .args(&args)
             .arg(cmd_path)
             .current_dir(src_path),
     )?;
 
     Ok(())
+}
+
+/// Repository-local variables, as listed by `git rev-parse --local-env-vars`.
+///
+/// Git sets these when it runs hooks, so a build started from a hook would
+/// otherwise run `git` against the caller's repository instead of the BoringSSL sources.
+const GIT_LOCAL_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    for var in GIT_LOCAL_ENV_VARS {
+        command.env_remove(var);
+    }
+    command
 }
 
 fn run_command(command: &mut Command) -> io::Result<Output> {
@@ -922,6 +953,10 @@ fn generate_bindings(config: &Config) -> Result<PathBuf, Box<dyn std::error::Err
         // Rust 1.99 flags such declarations of runtime symbols
         // (`suspicious_runtime_symbol_definitions`). Use `libc` for these.
         .blocklist_function("malloc|calloc|realloc|free")
+        // Only BoringSSL's own declarations, not transitive system headers. Match any
+        // `openssl/` directory, as `BORING_BSSL_INCLUDE_PATH` need not end in `include`.
+        .allowlist_file(r".*[/\\]openssl[/\\].*")
+        .opaque_type("FILE")
         .clang_args(get_extra_clang_args_for_bindgen(config))
         .clang_arg("-I")
         .clang_arg(include_path.display().to_string());

@@ -40,7 +40,7 @@ impl Hmac {
         ffi::init();
 
         let ctx = unsafe { cvt_p(ffi::HMAC_CTX_new())? };
-        // Own the allocation before initialization, which can also fail.
+        // Owned first, so that the context is freed if the initialization fails.
         let hmac = Hmac(ctx);
         unsafe {
             cvt(ffi::HMAC_Init_ex(

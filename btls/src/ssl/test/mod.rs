@@ -4,7 +4,8 @@ use std::io::prelude::*;
 use std::mem;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::error::ErrorStack;
@@ -13,9 +14,9 @@ use crate::pkey::PKey;
 use crate::srtp::SrtpProfileId;
 use crate::ssl::test::server::Server;
 use crate::ssl::{
-    self, ExtensionType, ShutdownResult, ShutdownState, Ssl, SslAcceptor, SslAcceptorBuilder,
-    SslConnector, SslContext, SslFiletype, SslInfoCallbackMode, SslMethod, SslOptions,
-    SslSignatureAlgorithm, SslStream, SslVerifyMode,
+    self, ExtensionType, NameType, ShutdownResult, ShutdownState, SniError, Ssl, SslAcceptor,
+    SslAcceptorBuilder, SslAlert, SslConnector, SslContext, SslFiletype, SslInfoCallbackMode,
+    SslMethod, SslOptions, SslRef, SslSignatureAlgorithm, SslStream, SslVerifyMode, Tls13Cipher,
 };
 use crate::ssl::{HandshakeError, SslVersion};
 use crate::x509::store::X509StoreBuilder;
@@ -27,11 +28,15 @@ use super::CompliancePolicy;
 mod cert_compressor;
 mod cert_verify;
 mod custom_verify;
+mod delegated_credentials;
 mod ech;
+mod ech_grease;
 mod grease_sigalgs;
 mod patch_ciphers;
 mod patches;
 mod private_key_method;
+mod quic;
+mod reverify;
 mod server;
 mod server_padding;
 mod session;
@@ -86,6 +91,18 @@ fn seal_app_data_is_unavailable_in_fips() {
         s.ssl_mut()
             .seal_app_data(&[io::IoSlice::new(b"x")], 1, &mut out),
         Ok(None)
+    ));
+}
+
+#[test]
+#[cfg(feature = "fips")]
+fn open_app_data_is_unavailable_in_fips() {
+    let server = Server::builder().build();
+
+    let mut s = server.client().connect();
+    assert!(matches!(
+        s.ssl_mut().open_app_data(&mut [0; 16]),
+        Ok(crate::ssl::Opened::Declined { consumed: 0 })
     ));
 }
 
@@ -438,6 +455,35 @@ fn test_select_cert_ok() {
 }
 
 #[test]
+fn test_select_cert_last_setter_wins() {
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let action_calls = Arc::new(AtomicUsize::new(0));
+    let mut server = Server::builder();
+
+    let old_calls_clone = old_calls.clone();
+    server
+        .ctx()
+        .set_select_certificate_callback(move |_client_hello| {
+            old_calls_clone.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+
+    let action_calls_clone = action_calls.clone();
+    server
+        .ctx()
+        .set_select_certificate_callback_with_action(move |_client_hello| {
+            action_calls_clone.fetch_add(1, Ordering::Relaxed);
+            Ok(ssl::SelectCertAction::Success)
+        });
+
+    let server = server.build();
+    server.client().connect();
+
+    assert_eq!(old_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(action_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn test_mutable_store() {
     #![allow(deprecated)]
 
@@ -497,9 +543,31 @@ fn test_select_cert_error() {
 }
 
 #[test]
+fn test_select_cert_disable_ech_without_ech_fails() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut server = Server::builder();
+    server.should_error();
+    let callback_calls = calls.clone();
+    server
+        .ctx()
+        .set_select_certificate_callback_with_action(move |_client_hello| {
+            if callback_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(ssl::SelectCertAction::DisableEch)
+            } else {
+                Err(ssl::SelectCertError::ERROR)
+            }
+        });
+    let server = server.build();
+
+    let client = server.client();
+    client.connect_err();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn test_select_cert_unknown_extension() {
     let mut server = Server::builder();
-    let unknown_extension = std::sync::Arc::new(std::sync::Mutex::new(Some(vec![])));
+    let unknown_extension = Arc::new(std::sync::Mutex::new(Some(vec![])));
 
     server.ctx().set_select_certificate_callback({
         let unknown = unknown_extension.clone();
@@ -523,7 +591,7 @@ fn test_select_cert_unknown_extension() {
 #[test]
 fn test_select_cert_alpn_extension() {
     let mut server = Server::builder();
-    let alpn_extension = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let alpn_extension = Arc::new(std::sync::Mutex::new(None));
     server.ctx().set_select_certificate_callback({
         let alpn = alpn_extension.clone();
         move |client_hello| {
@@ -706,13 +774,45 @@ fn flush_panic() {
 fn refcount_ssl_context() {
     let mut ssl = {
         let ctx = SslContext::builder(SslMethod::tls()).unwrap();
-        ssl::Ssl::new(&ctx.build()).unwrap()
+        Ssl::new(&ctx.build()).unwrap()
     };
 
     {
         let new_ctx_a = SslContext::builder(SslMethod::tls()).unwrap().build();
         let _new_ctx_b = ssl.set_ssl_context(&new_ctx_a);
     }
+}
+
+#[test]
+fn raw_ssl_preserves_context_before_first_context_swap() {
+    let initial_ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    let mut ssl = unsafe { Ssl::from_ptr(crate::ffi::SSL_new(initial_ctx.as_ptr())) };
+
+    assert_eq!(ssl.session_ctx().as_ptr(), initial_ctx.as_ptr());
+
+    let replacement_ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    ssl.set_ssl_context(&replacement_ctx).unwrap();
+
+    assert_eq!(ssl.ssl_context().as_ptr(), replacement_ctx.as_ptr());
+    assert_eq!(ssl.session_ctx().as_ptr(), initial_ctx.as_ptr());
+
+    let second_replacement_ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    ssl.set_ssl_context(&second_replacement_ctx).unwrap();
+
+    assert_eq!(ssl.ssl_context().as_ptr(), second_replacement_ctx.as_ptr());
+    assert_eq!(ssl.session_ctx().as_ptr(), initial_ctx.as_ptr());
+}
+
+#[test]
+fn raw_ssl_new_custom_verify() {
+    let server = Server::builder().build();
+    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    ctx.set_custom_verify_callback(SslVerifyMode::PEER, |_ssl| Ok(()));
+    let ctx = ctx.build();
+    let ssl = unsafe { Ssl::from_ptr(crate::ffi::SSL_new(ctx.as_ptr())) };
+    let mut stream = ssl.connect(server.connect_tcp()).unwrap();
+
+    stream.read_exact(&mut [0]).unwrap();
 }
 
 #[test]
@@ -893,6 +993,55 @@ fn connector_invalid_no_hostname_verification() {
         .connect("bogus.com", s)
         .unwrap();
     s.read_exact(&mut [0]).unwrap();
+}
+
+// SNI is omitted for IP literals and when disabled; a domain name carries it.
+#[test]
+fn connector_sends_sni_only_for_domain_names() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut server = Server::builder();
+    server.expected_connections_count(3);
+    server.ctx().set_select_certificate_callback({
+        let observed = Arc::clone(&observed);
+        move |client_hello| {
+            observed.lock().unwrap().push((
+                client_hello
+                    .get_extension(ExtensionType::SERVER_NAME)
+                    .is_some(),
+                client_hello
+                    .servername(NameType::HOST_NAME)
+                    .map(ToOwned::to_owned),
+            ));
+            Ok(())
+        }
+    });
+    let server = server.build();
+
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+    connector.set_ca_file("test/root-ca.pem").unwrap();
+    let connector = connector.build();
+    for (domain, use_sni) in [
+        ("127.0.0.1", true),
+        ("foobar.com", false),
+        ("foobar.com", true),
+    ] {
+        let mut s = connector
+            .configure()
+            .unwrap()
+            .use_server_name_indication(use_sni)
+            .verify_hostname(false)
+            .connect(domain, server.connect_tcp())
+            .unwrap();
+        s.read_exact(&mut [0]).unwrap();
+    }
+    assert_eq!(
+        *observed.lock().unwrap(),
+        [
+            (false, None),
+            (false, None),
+            (true, Some("foobar.com".to_owned()))
+        ]
+    );
 }
 
 #[test]
@@ -1095,7 +1244,7 @@ fn psk_ciphers() {
     let mut server = Server::builder();
     server.ctx().set_cipher_list(CIPHER).unwrap();
     server.ctx().set_psk_server_callback(|_, identity, psk| {
-        assert!(identity.unwrap_or(&[]) == CLIENT_IDENT);
+        assert_eq!(identity.unwrap_or(&[]), CLIENT_IDENT);
         psk[..PSK.len()].copy_from_slice(PSK);
         SERVER_CALLED.store(true, Ordering::SeqCst);
         Ok(PSK.len())
@@ -1105,7 +1254,7 @@ fn psk_ciphers() {
 
     let mut client = server.client();
     // This test relies on TLS 1.2 suites
-    client.ctx().set_options(super::SslOptions::NO_TLSV1_3);
+    client.ctx().set_options(SslOptions::NO_TLSV1_3);
     client.ctx().set_cipher_list(CIPHER).unwrap();
     client
         .ctx()
@@ -1123,25 +1272,206 @@ fn psk_ciphers() {
 }
 
 #[test]
-fn sni_callback_swapped_ctx() {
-    static CALLED_BACK: AtomicBool = AtomicBool::new(false);
+fn psk_callbacks_use_initial_context_after_context_swap() {
+    const CIPHER: &str = "PSK-AES128-CBC-SHA";
+    const PSK: &[u8] = b"thisisaverysecurekey";
+    const CLIENT_IDENT: &[u8] = b"thisisaclient";
+    let initial_client_called = Arc::new(AtomicBool::new(false));
+    let initial_client_called_result = initial_client_called.clone();
+    let initial_server_called = Arc::new(AtomicBool::new(false));
+    let initial_server_called_result = initial_server_called.clone();
+    let replacement_client_called = Arc::new(AtomicBool::new(false));
+    let replacement_client_called_result = replacement_client_called.clone();
+    let replacement_server_called = Arc::new(AtomicBool::new(false));
+    let replacement_server_called_result = replacement_server_called.clone();
+
+    let mut server = Server::builder();
+    server.ctx().set_cipher_list(CIPHER).unwrap();
+    server.ctx().set_psk_server_callback(Box::new(
+        move |_: &mut SslRef, identity: Option<&[u8]>, psk: &mut [u8]| {
+            assert_eq!(identity.unwrap_or(&[]), CLIENT_IDENT);
+            psk[..PSK.len()].copy_from_slice(PSK);
+            initial_server_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+
+    let mut replacement_context = SslContext::builder(SslMethod::tls()).unwrap();
+    replacement_context.set_psk_server_callback(Box::new(
+        move |_: &mut SslRef, identity: Option<&[u8]>, psk: &mut [u8]| {
+            assert_eq!(identity.unwrap_or(&[]), CLIENT_IDENT);
+            psk[..PSK.len()].copy_from_slice(PSK);
+            replacement_server_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+    let replacement_context = replacement_context.build();
+    server.ssl_cb(move |ssl| ssl.set_ssl_context(&replacement_context).unwrap());
+
+    let server = server.build();
+    let mut client = server.client();
+    client.ctx().set_options(SslOptions::NO_TLSV1_3);
+    client.ctx().set_cipher_list(CIPHER).unwrap();
+    client.ctx().set_psk_client_callback(Box::new(
+        move |_: &mut SslRef, _: Option<&[u8]>, identity: &mut [u8], psk: &mut [u8]| {
+            identity[..CLIENT_IDENT.len()].copy_from_slice(CLIENT_IDENT);
+            identity[CLIENT_IDENT.len()] = 0;
+            psk[..PSK.len()].copy_from_slice(PSK);
+            initial_client_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8], &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+    let mut client = client.build().builder();
+
+    let mut replacement_context = SslContext::builder(SslMethod::tls()).unwrap();
+    replacement_context.set_psk_client_callback(Box::new(
+        move |_: &mut SslRef, _: Option<&[u8]>, identity: &mut [u8], psk: &mut [u8]| {
+            identity[..CLIENT_IDENT.len()].copy_from_slice(CLIENT_IDENT);
+            identity[CLIENT_IDENT.len()] = 0;
+            psk[..PSK.len()].copy_from_slice(PSK);
+            replacement_client_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8], &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+    let replacement_context = replacement_context.build();
+    client.ssl().set_ssl_context(&replacement_context).unwrap();
+
+    client.connect();
+
+    assert!(initial_client_called_result.load(Ordering::SeqCst));
+    assert!(initial_server_called_result.load(Ordering::SeqCst));
+    assert!(!replacement_client_called_result.load(Ordering::SeqCst));
+    assert!(!replacement_server_called_result.load(Ordering::SeqCst));
+}
+
+#[test]
+fn sni_callback_uses_replacement_context_after_context_swap() {
+    type Callback = Box<dyn Fn(&mut SslRef, &mut SslAlert) -> Result<(), SniError> + Send + Sync>;
+
+    let initial_called = Arc::new(AtomicBool::new(false));
+    let initial_called_result = initial_called.clone();
+    let replacement_called = Arc::new(AtomicBool::new(false));
+    let replacement_called_result = replacement_called.clone();
+
+    let mut server = Server::builder();
+    server
+        .ctx()
+        .set_servername_callback(Box::new(move |_: &mut SslRef, _: &mut SslAlert| {
+            replacement_called.store(true, Ordering::SeqCst);
+            Ok(())
+        }) as Callback);
+
+    let mut session_ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    session_ctx.set_servername_callback(Box::new(move |_: &mut SslRef, _: &mut SslAlert| {
+        initial_called.store(true, Ordering::SeqCst);
+        Ok(())
+    }) as Callback);
+
+    let replacement_ctx = mem::replace(server.ctx(), session_ctx).build();
+    server.ssl_cb(move |ssl| ssl.set_ssl_context(&replacement_ctx).unwrap());
+
+    let server = server.build();
+    server.client().connect();
+
+    assert!(!initial_called_result.load(Ordering::SeqCst));
+    assert!(replacement_called_result.load(Ordering::SeqCst));
+}
+
+#[test]
+fn sni_callback_falls_back_to_session_ctx_after_context_swap() {
+    type Callback = Box<dyn Fn(&mut SslRef, &mut SslAlert) -> Result<(), SniError> + Send + Sync>;
+
+    let initial_called = Arc::new(AtomicBool::new(false));
+    let initial_called_result = initial_called.clone();
 
     let mut server = Server::builder();
 
-    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
-    ctx.set_servername_callback(|_, _| {
-        CALLED_BACK.store(true, Ordering::SeqCst);
+    let mut session_ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    session_ctx.set_servername_callback(Box::new(move |_: &mut SslRef, _: &mut SslAlert| {
+        initial_called.store(true, Ordering::SeqCst);
         Ok(())
-    });
+    }) as Callback);
 
-    let keyed_ctx = mem::replace(server.ctx(), ctx).build();
-    server.ssl_cb(move |ssl| ssl.set_ssl_context(&keyed_ctx).unwrap());
+    let replacement_ctx = mem::replace(server.ctx(), session_ctx).build();
+    server.ssl_cb(move |ssl| ssl.set_ssl_context(&replacement_ctx).unwrap());
 
     let server = server.build();
-
     server.client().connect();
 
-    assert!(CALLED_BACK.load(Ordering::SeqCst));
+    assert!(initial_called_result.load(Ordering::SeqCst));
+}
+
+struct SniContextDropSentinel(Arc<AtomicBool>);
+
+impl Drop for SniContextDropSentinel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn sni_callback_retains_selected_context_during_invocation() {
+    let context_dropped = Arc::new(AtomicBool::new(false));
+    let context_dropped_result = context_dropped.clone();
+    let callback_called = Arc::new(AtomicBool::new(false));
+    let callback_called_result = callback_called.clone();
+    let dropped_during_callback = Arc::new(AtomicBool::new(false));
+    let dropped_during_callback_result = dropped_during_callback.clone();
+    let sentinel_index = SslContext::new_ex_index::<SniContextDropSentinel>().unwrap();
+
+    let mut server = Server::builder();
+    server.ssl_cb(move |ssl| {
+        let session_ctx = ssl.ssl_context().to_owned();
+        let mut replacement_ctx = SslContext::builder(SslMethod::tls()).unwrap();
+        replacement_ctx
+            .set_certificate_chain_file("test/cert.pem")
+            .unwrap();
+        replacement_ctx
+            .set_private_key_file("test/key.pem", SslFiletype::PEM)
+            .unwrap();
+        replacement_ctx.set_ex_data(
+            sentinel_index,
+            SniContextDropSentinel(context_dropped.clone()),
+        );
+        let context_dropped = context_dropped.clone();
+        let callback_called = callback_called.clone();
+        let dropped_during_callback = dropped_during_callback.clone();
+        replacement_ctx.set_servername_callback(move |ssl, _| {
+            ssl.set_ssl_context(&session_ctx).unwrap();
+            dropped_during_callback.store(context_dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+            callback_called.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let replacement_ctx = replacement_ctx.build();
+        ssl.set_ssl_context(&replacement_ctx).unwrap();
+    });
+
+    let server = server.build();
+    server.client().connect();
+
+    assert!(callback_called_result.load(Ordering::SeqCst));
+    assert!(!dropped_during_callback_result.load(Ordering::SeqCst));
+    assert!(context_dropped_result.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -1225,6 +1555,102 @@ fn test_get_ciphers() {
     for (ctx_builder_cipher, ctx_cipher) in ctx_builder_ciphers.into_iter().zip(ctx_ciphers) {
         assert_eq!(ctx_builder_cipher, ctx_cipher);
     }
+}
+
+/// Whether BoringSSL sees AES hardware. CI masks AES-NI with `OPENSSL_ia32cap`
+/// and sets `BTLS_TEST_NO_AES` to also cover the defaults chosen without it.
+fn has_aes_hardware() -> bool {
+    // SAFETY: `EVP_has_aes_hardware` only reads CPU capabilities.
+    let has_aes = unsafe { crate::ffi::EVP_has_aes_hardware() } == 1;
+    assert!(
+        !(has_aes && std::env::var_os("BTLS_TEST_NO_AES").is_some()),
+        "OPENSSL_ia32cap did not mask AES hardware"
+    );
+    has_aes
+}
+
+#[test]
+fn set_tls13_ciphers_orders_offer_and_selection() {
+    // BoringSSL's default client order depends on AES hardware.
+    let default_order = if has_aes_hardware() {
+        vec![0x1301, 0x1302, 0x1303]
+    } else {
+        vec![0x1303, 0x1301, 0x1302]
+    };
+    let offered = Arc::new(Mutex::new(Vec::new()));
+    let tls13_offer = |hello: &ssl::ClientHello<'_>| {
+        hello
+            .ciphers()
+            .chunks_exact(2)
+            .map(|id| u16::from_be_bytes([id[0], id[1]]))
+            .filter(|id| (0x1301..=0x1303).contains(id))
+            .collect::<Vec<_>>()
+    };
+
+    let mut server = Server::builder();
+    server.expected_connections_count(3);
+    // Never first in BoringSSL's default server order, with or without AES hardware.
+    server
+        .ctx()
+        .set_tls13_ciphers(&[Tls13Cipher::AES_256_GCM_SHA384])
+        .unwrap();
+    server.ctx().set_select_certificate_callback({
+        let offered = offered.clone();
+        move |hello| {
+            offered.lock().unwrap().push(tls13_offer(&hello));
+            Ok(())
+        }
+    });
+    let server = server.build();
+
+    // A non-default order, as Firefox sends it.
+    let mut client = server.client_with_root_ca();
+    client
+        .ctx()
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    client
+        .ctx()
+        .set_tls13_ciphers(&[
+            Tls13Cipher::AES_128_GCM_SHA256,
+            Tls13Cipher::CHACHA20_POLY1305_SHA256,
+            Tls13Cipher::AES_256_GCM_SHA384,
+        ])
+        .unwrap();
+    let client = client.build();
+    let stream = client.builder().connect();
+    // The server's own list decides the suite.
+    assert_eq!(
+        stream.ssl().current_cipher().unwrap().standard_name(),
+        Some("TLS_AES_256_GCM_SHA384")
+    );
+
+    let mut connection = client.builder();
+    connection
+        .ssl()
+        .set_tls13_ciphers(&[
+            Tls13Cipher::CHACHA20_POLY1305_SHA256,
+            Tls13Cipher::AES_256_GCM_SHA384,
+        ])
+        .unwrap();
+    connection.connect();
+
+    // An empty list restores BoringSSL's default, not the context's list.
+    let mut connection = client.builder();
+    connection.ssl().set_tls13_ciphers(&[]).unwrap();
+    connection.connect();
+
+    assert_eq!(
+        *offered.lock().unwrap(),
+        [
+            vec![0x1301, 0x1303, 0x1302],
+            vec![0x1303, 0x1302],
+            default_order
+        ]
+    );
+    // Only TLS 1.3 suites are accepted.
+    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    assert!(ctx.set_tls13_ciphers(&[Tls13Cipher(0xc02f)]).is_err());
 }
 
 #[test]
@@ -1428,7 +1854,7 @@ fn peer_signature_algorithm_mtls_server_sees_client() {
     // Observe from a server-side HANDSHAKE_DONE info callback so the capture
     // happens synchronously during the server's accept, before the client's
     // connect() returns.
-    let captured = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let captured = Arc::new(AtomicBool::new(false));
 
     let mut server_builder = Server::builder();
     {
@@ -1439,14 +1865,14 @@ fn peer_signature_algorithm_mtls_server_sees_client() {
             .set_verify_cert_store(store.build())
             .unwrap();
         server_builder.ctx().set_verify(SslVerifyMode::PEER);
-        let captured_cb = std::sync::Arc::clone(&captured);
+        let captured_cb = Arc::clone(&captured);
         server_builder
             .ctx()
             .set_info_callback(move |ssl, mode, _value| {
                 if mode == SslInfoCallbackMode::HANDSHAKE_DONE {
                     if let Some(sa) = ssl.peer_signature_algorithm() {
                         assert!(sa.name().is_some(), "client sig scheme should have a name");
-                        captured_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                        captured_cb.store(true, Ordering::SeqCst);
                     }
                 }
             });
@@ -1465,7 +1891,7 @@ fn peer_signature_algorithm_mtls_server_sees_client() {
     let _ = client_builder.connect();
 
     assert!(
-        captured.load(std::sync::atomic::Ordering::SeqCst),
+        captured.load(Ordering::SeqCst),
         "server should observe client signature scheme during mTLS",
     );
 }
@@ -1474,18 +1900,18 @@ fn peer_signature_algorithm_mtls_server_sees_client() {
 fn signature_algorithm_used_server_default() {
     // BoringSSL only retains signature_algorithm_used during the handshake, so we
     // capture it from a HANDSHAKE_DONE info callback.
-    let captured = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let captured = Arc::new(AtomicBool::new(false));
 
     let mut server_builder = Server::builder();
     {
-        let captured_cb = std::sync::Arc::clone(&captured);
+        let captured_cb = Arc::clone(&captured);
         server_builder
             .ctx()
             .set_info_callback(move |ssl, mode, _value| {
                 if mode == SslInfoCallbackMode::HANDSHAKE_DONE {
                     if let Some(sa) = ssl.signature_algorithm_used() {
                         assert!(sa.name().is_some());
-                        captured_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                        captured_cb.store(true, Ordering::SeqCst);
                     }
                 }
             });
@@ -1494,7 +1920,7 @@ fn signature_algorithm_used_server_default() {
     let _ = server.client_with_root_ca().connect();
 
     assert!(
-        captured.load(std::sync::atomic::Ordering::SeqCst),
+        captured.load(Ordering::SeqCst),
         "server should observe signature_algorithm_used at HANDSHAKE_DONE",
     );
 }
@@ -1527,8 +1953,8 @@ fn signature_algorithm_used_mtls_client() {
     }
     let server = server_builder.build();
 
-    let captured = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let captured_cb = std::sync::Arc::clone(&captured);
+    let captured = Arc::new(AtomicBool::new(false));
+    let captured_cb = Arc::clone(&captured);
 
     let mut client_builder = server.client_with_root_ca();
     client_builder
@@ -1545,14 +1971,14 @@ fn signature_algorithm_used_mtls_client() {
             if mode == SslInfoCallbackMode::HANDSHAKE_DONE {
                 if let Some(sa) = ssl.signature_algorithm_used() {
                     assert!(sa.name().is_some());
-                    captured_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                    captured_cb.store(true, Ordering::SeqCst);
                 }
             }
         });
     let _ = client_builder.connect();
 
     assert!(
-        captured.load(std::sync::atomic::Ordering::SeqCst),
+        captured.load(Ordering::SeqCst),
         "client should observe signature_algorithm_used at HANDSHAKE_DONE in mTLS",
     );
 }
