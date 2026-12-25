@@ -15,12 +15,6 @@ below are not offered upstream.
   for. Without it, CMake targets the SDK's version, and linking for an
   older iOS warns on every object or fails (`___chkstk_darwin` below
   iOS 13).
-- **`SslRef::set_connect_state` / `set_accept_state`** (`btls`): a caller
-  that wraps an `Ssl` in `SslStream::new` and drives the handshake itself
-  could not pick the side without the FFI. sail drives its TCP handshakes
-  over memory buffers, but still calls `SSL_set_connect_state` /
-  `SSL_set_accept_state` through `btls-sys` itself, so nothing in sail
-  uses this patch today: it can be dropped, or sail can move to it.
 - **REALITY hooks** (`btls-sys`, `reality.patch` on BoringSSL):
   - `SSL_set_client_hello_finalize_cb` hands the encoded first ClientHello,
     the client random and the X25519 private key to a callback that

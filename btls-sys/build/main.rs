@@ -569,6 +569,8 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
             "0012-boringssl-cheap-error-reset.patch",
             "0013-ech-grease-payload-policy.patch",
             "0014-boringssl-open-app-data.patch",
+            "reality.patch",
+            "fingerprint.patch",
         ] {
             println!("cargo:warning=applying {patch_name} to boringssl");
             apply_patch(config, patch_name)?;
@@ -587,12 +589,6 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
 
     println!("cargo:warning=applying loongarch patch to boringssl");
     apply_patch(config, "boringssl-loongarch.patch")?;
-
-    println!("cargo:warning=applying reality patch to boringssl");
-    apply_patch(config, "reality.patch")?;
-
-    println!("cargo:warning=applying fingerprint patch to boringssl");
-    apply_patch(config, "fingerprint.patch")?;
 
     if config.features.underscore_wildcards {
         println!("cargo:warning=applying underscore wildcards patch to boringssl");
