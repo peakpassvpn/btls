@@ -1,6 +1,5 @@
 use std::io::{Read, Write};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,7 +26,25 @@ pub(super) static CLIENT_SESSION_INDEX: LazyLock<Index<SslContext, ClientSession
     LazyLock::new(|| SslContext::new_ex_index().unwrap());
 pub(super) static SESSION_PEER_INDEX: LazyLock<Index<Ssl, SessionPeer>> =
     LazyLock::new(|| Ssl::new_ex_index().unwrap());
-static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_has_atomic = "64")]
+fn next_issuer() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
+    NEXT_ISSUER.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn next_issuer() -> u64 {
+    use std::sync::Mutex;
+
+    static NEXT_ISSUER: Mutex<u64> = Mutex::new(1);
+    let mut next = NEXT_ISSUER.lock().unwrap_or_else(|e| e.into_inner());
+    let id = *next;
+    *next = next.wrapping_add(1);
+    id
+}
 
 const FFDHE_2048: &str = "
 -----BEGIN DH PARAMETERS-----
@@ -179,7 +196,7 @@ impl SslConnectorBuilder {
         F: Fn(&mut SslRef, ClientSession) + 'static + Sync + Send,
     {
         let callback = ClientSessionCallback {
-            issuer: NEXT_ISSUER.fetch_add(1, Ordering::Relaxed),
+            issuer: next_issuer(),
             callback: Box::new(callback),
         };
         self.replace_ex_data(*CLIENT_SESSION_INDEX, callback);
